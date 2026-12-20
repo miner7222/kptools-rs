@@ -694,7 +694,9 @@ pub fn patch_update_img_buf(
 
 fn hexstr_to_bytes(s: &str) -> Vec<u8> {
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| (from_hex(p[0]) << 4) | from_hex(p[1]))
         .collect()
 }

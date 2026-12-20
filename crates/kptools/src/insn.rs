@@ -72,7 +72,6 @@ pub fn can_b_imm(from: u64, to: u64) -> bool {
     }
 }
 
-
 /// ARMv8 A64 main encoding class used by `pid_vnr` verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InsnClass {
