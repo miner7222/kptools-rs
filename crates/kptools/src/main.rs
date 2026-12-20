@@ -1,5 +1,12 @@
 //! kptools binary entry point.
 
 fn main() {
-    std::process::exit(kptools::cli::main(std::env::args().collect()).unwrap_or(1));
+    let code = match kptools::cli::main(std::env::args().collect()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("[-] {e}");
+            1
+        }
+    };
+    std::process::exit(code);
 }
