@@ -23,6 +23,7 @@ lz4 = "1"
 lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
 lzma-rust2 = "0.20"
 zstd = "0.13"
+zopfli = { version = "0.8", default-features = false, features = ["gzip", "std"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
