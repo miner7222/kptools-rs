@@ -478,6 +478,84 @@ fn shifted_offset(value: usize, old_start: usize, new_start: usize) -> Result<us
     .ok_or_else(|| Error::bad_bootimg("AVB offset shift overflow"))
 }
 
+const TAIL_SCAN_WINDOW: usize = 512 * 1024;
+const TAIL_ZERO_GAP_MIN: usize = 64 * 1024;
+
+/// End of the rest data that must stay contiguous behind the kernel: the
+/// header-described sections and, for AVB images, the selected metadata blob.
+/// `avb_end` is relative to the start of the rest data.
+fn compute_rest_protected_end(
+    hdr: &BootImgHdr,
+    header_ver: u32,
+    page_size: u32,
+    fmt_size: u32,
+    extracted_size: u32,
+    avb_end: Option<u64>,
+    tail_read_size: usize,
+) -> usize {
+    let align = |v: u32| (v as u64).div_ceil(page_size as u64) * page_size as u64;
+    let (second_size, recovery_dtbo_size, dtb_size) =
+        (hdr.second_size, hdr.recovery_dtbo_size, hdr.dtb_size);
+    let mut end = align(fmt_size);
+    end += align(second_size);
+    end += align(extracted_size);
+    if header_ver == 1 || header_ver == 2 {
+        end += align(recovery_dtbo_size);
+    }
+    if header_ver == 2 {
+        end += align(dtb_size);
+    }
+    if let Some(avb_end) = avb_end {
+        end = end.max(avb_end);
+    }
+    end.min(tail_read_size as u64) as usize
+}
+
+/// Scans back up to `TAIL_SCAN_WINDOW` bytes from `last_nz` for trailing data
+/// separated from earlier content by at least `TAIL_ZERO_GAP_MIN` zero bytes,
+/// so it can stay pinned at the end of the image instead of moving with the
+/// kernel. Returns the trailer start within `buf`.
+fn find_tail_trailer(buf: &[u8], last_nz: usize, protected_end: usize) -> Option<usize> {
+    if last_nz <= protected_end || buf.len() - last_nz > TAIL_SCAN_WINDOW {
+        return None;
+    }
+    let scan_floor = last_nz.saturating_sub(TAIL_SCAN_WINDOW).max(protected_end);
+    if last_nz - scan_floor < TAIL_ZERO_GAP_MIN && scan_floor == protected_end {
+        return None;
+    }
+
+    let mut cur_trailer_start = last_nz;
+    let mut zero_run = 0usize;
+    let mut trailer_start = None;
+    for i in (scan_floor + 1..=last_nz).rev() {
+        if buf[i - 1] != 0 {
+            cur_trailer_start = i - 1;
+            zero_run = 0;
+        } else {
+            zero_run += 1;
+            if zero_run >= TAIL_ZERO_GAP_MIN && cur_trailer_start < last_nz {
+                trailer_start = Some(cur_trailer_start);
+            }
+        }
+    }
+
+    // A zero run reaching the window floor may continue below it.
+    if zero_run > 0 && zero_run < TAIL_ZERO_GAP_MIN && cur_trailer_start < last_nz {
+        let mut i = scan_floor;
+        while i > protected_end && zero_run < TAIL_ZERO_GAP_MIN {
+            if buf[i - 1] != 0 {
+                break;
+            }
+            zero_run += 1;
+            i -= 1;
+        }
+        if zero_run >= TAIL_ZERO_GAP_MIN {
+            trailer_start = Some(cur_trailer_start);
+        }
+    }
+    trailer_start
+}
+
 pub fn repack_bootimg(
     orig_boot_path: &Path,
     new_kernel_path: &Path,
@@ -593,9 +671,6 @@ pub fn repack_bootimg_mem(
     let rest_data_offset = (page_size as usize)
         .checked_add(old_k_aligned)
         .ok_or_else(|| Error::bad_bootimg("rest data offset overflow"))?;
-    if rest_data_offset > total_size {
-        return Err(Error::bad_bootimg("padded kernel past file end"));
-    }
     hdr.kernel_size = final_k_size
         .checked_add(dtb_size)
         .ok_or_else(|| Error::bad_bootimg("repacked kernel size overflow"))?;
@@ -606,33 +681,48 @@ pub fn repack_bootimg_mem(
     let new_rest_offset = (page_size as usize)
         .checked_add(new_k_total_aligned)
         .ok_or_else(|| Error::bad_bootimg("repacked rest offset overflow"))?;
+    let footer_reserve = if avb.is_some() { avb_size_of } else { 0 };
     let avb_metadata = if let Some(footer) = avb {
-        let old_image_size = usize::try_from(u64::from_be_bytes(footer.image_size))
-            .map_err(|_| Error::bad_bootimg("AVB image_size overflow"))?;
-        let old_vbmeta_offset = usize::try_from(u64::from_be_bytes(footer.vbmeta_offset))
-            .map_err(|_| Error::bad_bootimg("AVB vbmeta_offset overflow"))?;
-        let vbmeta_size = usize::try_from(u64::from_be_bytes(footer.vbmeta_size))
-            .map_err(|_| Error::bad_bootimg("AVB vbmeta_size overflow"))?;
-        let footer_offset = total_size - avb_size_of;
-        let metadata_end = old_vbmeta_offset
-            .checked_add(vbmeta_size)
-            .ok_or_else(|| Error::bad_bootimg("AVB metadata bounds overflow"))?;
-        if footer_offset < rest_data_offset
-            || u32::from_be_bytes(footer.version) != 1
-            || old_image_size < rest_data_offset
-            || old_vbmeta_offset < old_image_size
-            || old_vbmeta_offset < rest_data_offset
-            || vbmeta_size < AVB_VBMETA_MIN_SIZE
-            || metadata_end > footer_offset
-            || &data[old_vbmeta_offset..old_vbmeta_offset + 4] != b"AVB0"
+        let old_image_size = u64::from_be_bytes(footer.image_size);
+        let old_vbmeta_offset = u64::from_be_bytes(footer.vbmeta_offset);
+        let old_vbmeta_size = u64::from_be_bytes(footer.vbmeta_size);
+        let orig_footer_offset = (total_size - footer_reserve) as u64;
+        logi!(
+            "AVB footer: image_size={old_image_size}, vbmeta_offset={old_vbmeta_offset}, vbmeta_size={old_vbmeta_size}, shift={}",
+            new_k_total_aligned as i64 - old_k_aligned as i64
+        );
+        let err = if u32::from_be_bytes(footer.version) != 1 {
+            Some("unsupported AVB footer version")
+        } else if old_image_size < rest_data_offset as u64 {
+            Some("AVB image_size does not cover the kernel")
+        } else if old_vbmeta_offset < old_image_size || old_vbmeta_offset > orig_footer_offset {
+            Some("AVB vbmeta_offset points outside the image")
+        } else if old_vbmeta_size < AVB_VBMETA_MIN_SIZE as u64
+            || old_vbmeta_size > orig_footer_offset - old_vbmeta_offset
         {
-            return Err(Error::bad_bootimg("invalid AVB footer or metadata"));
+            Some("AVB vbmeta_size does not fit the image")
+        } else if &data[old_vbmeta_offset as usize..old_vbmeta_offset as usize + 4] != b"AVB0" {
+            Some("AVB vbmeta_offset does not point at a vbmeta image")
+        } else {
+            None
+        };
+        let refuse =
+            |err: &str| Error::bad_bootimg(format!("{err}, refusing to write a broken AVB footer"));
+        if let Some(err) = err {
+            return Err(refuse(err));
         }
+        // The checks above bound every value by the image size.
+        let old_image_size = old_image_size as usize;
+        let old_vbmeta_offset = old_vbmeta_offset as usize;
+        let vbmeta_size = old_vbmeta_size as usize;
         let new_image_size = shifted_offset(old_image_size, rest_data_offset, new_rest_offset)?;
         let new_vbmeta_offset =
             shifted_offset(old_vbmeta_offset, rest_data_offset, new_rest_offset)?;
-        if new_image_size < new_rest_offset || new_vbmeta_offset < new_image_size {
-            return Err(Error::bad_bootimg("shifted AVB bounds invalid"));
+        if new_image_size < new_rest_offset {
+            return Err(refuse("AVB image_size would not cover the repacked kernel"));
+        }
+        if new_vbmeta_offset < new_image_size {
+            return Err(refuse("AVB vbmeta_offset would precede the repacked image"));
         }
         Some((
             footer,
@@ -647,12 +737,59 @@ pub fn repack_bootimg_mem(
     let mut checksum_aligned = align_up(fmt_size, page_size);
 
     // Every byte following the padded kernel is opaque except a recognized AVB footer.
-    let tail_end = if avb.is_some() {
-        total_size - avb_size_of
+    // Kernel padding missing from the end of the file leaves an empty rest.
+    let rest_data_size = total_size.saturating_sub(rest_data_offset);
+    let rest_start = rest_data_offset.min(total_size);
+    let rest_buf = &data[rest_start..rest_start.max(total_size - footer_reserve)];
+    let last_nonzero = |buf: &[u8]| buf.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    // Trailing zeros are dropped and recreated by the padding up to the image size.
+    let mut rest_len = last_nonzero(rest_buf);
+    let mut trailer: &[u8] = &[];
+    let mut tail_reserve = 0usize;
+    if rest_len > 0 {
+        let avb_end =
+            avb_metadata.map(|(_, off, size, _, _)| (off - rest_data_offset + size) as u64);
+        let protected_end = compute_rest_protected_end(
+            &hdr,
+            header_ver,
+            page_size,
+            fmt_size,
+            extracted_size,
+            avb_end,
+            rest_buf.len(),
+        );
+        if let Some(start) = find_tail_trailer(rest_buf, rest_len, protected_end) {
+            trailer = &rest_buf[start..rest_len];
+            tail_reserve = rest_buf.len() - start;
+            logi!(
+                "Preserving tail trailer separately: offset={}, size={} bytes (tail_reserve={tail_reserve})",
+                rest_data_offset + start,
+                trailer.len()
+            );
+            rest_len = last_nonzero(&rest_buf[..start]);
+        }
+        if rest_len > 0 {
+            logi!("Rest data size: {rest_data_size} bytes, Actual used size: {rest_len} bytes");
+        }
+    }
+
+    // Keep the original image size unless the repacked kernel, non-zero tail,
+    // full AVB metadata, pinned trailer or AVB footer needs more room.
+    let mut min_content_end = new_rest_offset + rest_len;
+    if let Some((_, _, size, _, new_offset)) = avb_metadata {
+        min_content_end = min_content_end.max(new_offset + size);
+    }
+    let min_total_size = min_content_end + tail_reserve + footer_reserve;
+    let out_size = if min_total_size > total_size {
+        let grown = min_total_size
+            .div_ceil(page_size as usize)
+            .checked_mul(page_size as usize)
+            .ok_or_else(|| Error::bad_bootimg("repacked image size overflow"))?;
+        logi!("Tail no longer fits, growing image to {grown} bytes");
+        grown
     } else {
         total_size
     };
-    let rest_buf = &data[rest_data_offset..tail_end];
 
     // Upstream skips the hash rewrite for modern signed images that rely on
     // AVB alone. A dynamic digest keeps the update order identical for SHA-1
@@ -713,58 +850,50 @@ pub fn repack_bootimg_mem(
         }
     }
 
-    let mut out = Vec::with_capacity(total_size);
+    let mut out = Vec::with_capacity(out_size);
     out.extend_from_slice(bytemuck::bytes_of(&hdr));
     out.resize(page_size as usize, 0);
     out.extend_from_slice(&final_k);
     if !extracted_dtb.is_empty() {
         out.extend_from_slice(&extracted_dtb);
     }
-    let k_end = new_rest_offset;
-    if out.len() < k_end {
-        out.resize(k_end, 0);
-    } else {
-        out.truncate(k_end);
-    }
+    // The final kernel page is padded even when nothing follows it.
+    out.resize(new_rest_offset, 0);
+    out.extend_from_slice(&rest_buf[..rest_len]);
 
-    // AVB images commonly reserve zero slack before the footer. Reuse it when
-    // the padded kernel grows, but never trim any part of the metadata blob.
-    let copied_tail = if let Some((_, old_offset, size, _, _)) = avb_metadata {
-        let metadata_end = old_offset + size - rest_data_offset;
-        let last_nonzero = rest_buf.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        &rest_buf[..metadata_end.max(last_nonzero)]
-    } else {
-        rest_buf
-    };
-    out.extend_from_slice(copied_tail);
-    if let Some((mut footer, old_offset, size, new_image_size, new_offset)) = avb_metadata {
-        let new_end = new_offset
-            .checked_add(size)
-            .ok_or_else(|| Error::bad_bootimg("shifted AVB metadata overflow"))?;
-        let original_end = old_offset + size;
-        if new_end > out.len() || out[new_offset..new_end] != data[old_offset..original_end] {
-            return Err(Error::bad_bootimg("AVB metadata was not preserved"));
-        }
-        let required_size = out
-            .len()
-            .checked_add(avb_size_of)
-            .ok_or_else(|| Error::bad_bootimg("repacked AVB image size overflow"))?;
-        let footer_start = if required_size <= total_size {
-            total_size - avb_size_of
+    // Pin the trailer to the end of the image, right before the AVB footer.
+    let footer_pos = out_size - footer_reserve;
+    let tail_pos = footer_pos - tail_reserve;
+    if out.len() > tail_pos {
+        let what = if !trailer.is_empty() {
+            "tail trailer"
+        } else if avb.is_some() {
+            "the AVB footer"
         } else {
-            required_size
-                .div_ceil(page_size as usize)
-                .checked_mul(page_size as usize)
-                .and_then(|size| size.checked_sub(avb_size_of))
-                .ok_or_else(|| Error::bad_bootimg("repacked AVB image padding overflow"))?
+            "tail padding"
         };
-        if new_end > footer_start {
-            return Err(Error::bad_bootimg("AVB metadata overlaps footer"));
+        return Err(Error::bad_bootimg(format!(
+            "Repacked image ends at {}, no room for {what} at {tail_pos}",
+            out.len()
+        )));
+    }
+    out.resize(tail_pos, 0);
+    out.extend_from_slice(trailer);
+    out.resize(footer_pos, 0);
+
+    if let Some((mut footer, old_offset, size, new_image_size, new_offset)) = avb_metadata {
+        // Point the footer only at a metadata blob that survived byte for byte;
+        // every other footer field stays as in the original image.
+        let new_end = new_offset + size;
+        if new_end > footer_pos || out[new_offset..new_end] != data[old_offset..old_offset + size] {
+            return Err(Error::bad_bootimg(format!(
+                "AVB metadata at offset {new_offset} was not preserved, refusing to point the footer at it"
+            )));
         }
-        out.resize(footer_start, 0);
         footer.image_size = (new_image_size as u64).to_be_bytes();
         footer.vbmeta_offset = (new_offset as u64).to_be_bytes();
         out.extend_from_slice(bytemuck::bytes_of(&footer));
+        logi!("- Preserved original AVB metadata at offset {new_offset}");
     }
 
     write_file(out_boot_path, &out)?;
@@ -997,6 +1126,239 @@ mod tests {
             let image = raw_boot_image(4, tail);
             let output = repack_fixture(&image, b"NEWS").unwrap();
             assert_eq!(&output[PAGE_SIZE_DEFAULT as usize * 2..], tail);
+        }
+    }
+
+    fn avb_footer_bytes(image_size: usize, vbmeta_offset: usize, vbmeta_size: u64) -> Vec<u8> {
+        let mut footer = AvbFooter::zeroed();
+        footer.magic = *b"AVBf";
+        footer.version = 1u32.to_be_bytes();
+        footer.image_size = (image_size as u64).to_be_bytes();
+        footer.vbmeta_offset = (vbmeta_offset as u64).to_be_bytes();
+        footer.vbmeta_size = vbmeta_size.to_be_bytes();
+        bytemuck::bytes_of(&footer).to_vec()
+    }
+
+    #[test]
+    fn final_kernel_page_padding_written_and_original_size_kept() {
+        let page = PAGE_SIZE_DEFAULT as usize;
+        // Nothing follows the kernel: the last kernel page must still be padded.
+        let image = raw_boot_image(4, &[]);
+        assert_eq!(image.len(), 2 * page);
+        let output = repack_fixture(&image, &vec![b'N'; 5000]).unwrap();
+        assert_eq!(output.len(), 3 * page);
+        assert!(output[page..page + 5000].iter().all(|&b| b == b'N'));
+        assert!(output[page + 5000..].iter().all(|&b| b == 0));
+
+        // A shrinking kernel keeps the original image size.
+        let image = raw_boot_image(5000, &[]);
+        let output = repack_fixture(&image, b"NEWS").unwrap();
+        assert_eq!(output.len(), image.len());
+        assert_eq!(&output[page..page + 4], b"NEWS");
+        assert!(output[page + 4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn avb_growth_reserves_full_vbmeta_and_footer() {
+        let page = PAGE_SIZE_DEFAULT as usize;
+        let (mut image, old_rest) = avb_boot_image(4);
+        // Metadata ends in zeros and the footer follows the tail without slack,
+        // so growth has to extend the image to keep the whole blob.
+        image[old_rest + 300..old_rest + 512].fill(0);
+        let output = repack_fixture(&image, &vec![b'N'; 5000]).unwrap();
+        let new_rest = old_rest + page;
+        let needed = new_rest + 384 + AVB_FOOTER_SIZE;
+        assert_eq!(output.len(), needed.div_ceil(page) * page);
+        assert_eq!(
+            &output[new_rest..new_rest + 384],
+            &image[old_rest..old_rest + 384]
+        );
+        assert!(output[new_rest + 384..output.len() - AVB_FOOTER_SIZE]
+            .iter()
+            .all(|&b| b == 0));
+        let footer: AvbFooter = *bytemuck::from_bytes(&output[output.len() - AVB_FOOTER_SIZE..]);
+        assert_eq!(u64::from_be_bytes(footer.image_size), new_rest as u64);
+        assert_eq!(
+            u64::from_be_bytes(footer.vbmeta_offset),
+            (new_rest + 128) as u64
+        );
+        assert_eq!(u64::from_be_bytes(footer.vbmeta_size), 256);
+
+        // Metadata ends 10 bytes below a page boundary of the repacked image, so
+        // only the footer crosses it.
+        let mut tail = vec![0x5au8; 4086];
+        tail[128..132].copy_from_slice(b"AVB0");
+        tail.extend_from_slice(&avb_footer_bytes(old_rest, old_rest + 128, 3958));
+        let image = raw_boot_image(4, &tail);
+        let output = repack_fixture(&image, &vec![b'N'; 5000]).unwrap();
+        assert_eq!(output.len(), new_rest + 2 * page);
+        assert_eq!(&output[new_rest..new_rest + 4086], &tail[..4086]);
+        assert!(output[new_rest + 4086..output.len() - AVB_FOOTER_SIZE]
+            .iter()
+            .all(|&b| b == 0));
+        assert_eq!(
+            &output[output.len() - AVB_FOOTER_SIZE..],
+            &avb_footer_bytes(new_rest, new_rest + 128, 3958)
+        );
+
+        // The last non-zero byte sits well below the boundary, but the metadata's
+        // trailing zeros cross it.
+        let mut tail = vec![0x5au8; 2000];
+        tail[128..132].copy_from_slice(b"AVB0");
+        tail.resize(4128, 0);
+        tail.extend_from_slice(&avb_footer_bytes(old_rest, old_rest + 128, 4000));
+        let image = raw_boot_image(4, &tail);
+        let output = repack_fixture(&image, &vec![b'N'; 5000]).unwrap();
+        assert_eq!(output.len(), new_rest + 2 * page);
+        assert_eq!(&output[new_rest..new_rest + 4128], &tail[..4128]);
+        assert_eq!(
+            &output[output.len() - AVB_FOOTER_SIZE..],
+            &avb_footer_bytes(new_rest, new_rest + 128, 4000)
+        );
+    }
+
+    #[test]
+    fn kernel_padding_missing_from_file_end_is_an_empty_rest() {
+        let page = PAGE_SIZE_DEFAULT as usize;
+        let mut image = raw_boot_image(5000, &[]);
+        image.truncate(page + 5000);
+        let output = repack_fixture(&image, &vec![b'N'; 5000]).unwrap();
+        assert_eq!(output.len(), 12288);
+        assert!(output[page..page + 5000].iter().all(|&b| b == b'N'));
+        assert!(output[page + 5000..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn trailer_after_zero_gap_stays_pinned_without_footer() {
+        let page = PAGE_SIZE_DEFAULT as usize;
+        let mut tail = vec![0x11u8; 100];
+        tail.resize(100 + 70_000, 0);
+        tail.extend_from_slice(&[0x22; 50]);
+        tail.resize(tail.len() + 1000, 0);
+        let image = raw_boot_image(4, &tail);
+        let trailer_at = image.len() - 1050;
+
+        // Growth inside the zero gap: size and trailer offset stay put.
+        let output = repack_fixture(&image, &vec![b'N'; 5000]).unwrap();
+        assert_eq!(output.len(), image.len());
+        assert_eq!(&output[3 * page..3 * page + 100], &[0x11; 100]);
+        assert!(output[3 * page + 100..trailer_at].iter().all(|&b| b == 0));
+        assert_eq!(&output[trailer_at..trailer_at + 50], &[0x22; 50]);
+        assert!(output[trailer_at + 50..].iter().all(|&b| b == 0));
+
+        // Growth past the gap: the image grows, the trailer keeps its end distance.
+        let output = repack_fixture(&image, &vec![b'N'; 90_000]).unwrap();
+        let new_rest = page + 90_000usize.div_ceil(page) * page;
+        let grown = (new_rest + 100 + 1050).div_ceil(page) * page;
+        assert_eq!(output.len(), grown);
+        assert_eq!(&output[new_rest..new_rest + 100], &[0x11; 100]);
+        assert_eq!(&output[grown - 1050..grown - 1000], &[0x22; 50]);
+
+        // Data inside a header-described section is never split off.
+        let mut image = image;
+        image[16..20].copy_from_slice(&70_150u32.to_le_bytes()); // ramdisk_size, up to the trailer end
+        let output = repack_fixture(&image, &vec![b'N'; 5000]).unwrap();
+        assert_eq!(output.len(), (3 * page + 70_150).div_ceil(page) * page);
+        let shifted = trailer_at + page;
+        assert_eq!(&output[shifted..shifted + 50], &[0x22; 50]);
+    }
+
+    #[test]
+    fn trailer_after_zero_gap_stays_pinned_with_footer() {
+        let page = PAGE_SIZE_DEFAULT as usize;
+        let old_rest = 2 * page;
+        let mut tail = vec![0x5au8; 384];
+        tail[128..132].copy_from_slice(b"AVB0");
+        tail.resize(384 + 70_000, 0);
+        tail.extend_from_slice(&[0x33; 40]);
+        tail.resize(tail.len() + 200, 0);
+        tail.extend_from_slice(&avb_footer_bytes(old_rest, old_rest + 128, 256));
+        let image = raw_boot_image(4, &tail);
+        let trailer_at = image.len() - AVB_FOOTER_SIZE - 240;
+
+        let output = repack_fixture(&image, &vec![b'N'; 5000]).unwrap();
+        let new_rest = old_rest + page;
+        assert_eq!(output.len(), image.len());
+        assert_eq!(
+            &output[new_rest..new_rest + 384],
+            &image[old_rest..old_rest + 384]
+        );
+        assert!(output[new_rest + 384..trailer_at].iter().all(|&b| b == 0));
+        assert_eq!(&output[trailer_at..trailer_at + 40], &[0x33; 40]);
+        assert!(output[trailer_at + 40..output.len() - AVB_FOOTER_SIZE]
+            .iter()
+            .all(|&b| b == 0));
+        let footer: AvbFooter = *bytemuck::from_bytes(&output[output.len() - AVB_FOOTER_SIZE..]);
+        assert_eq!(u64::from_be_bytes(footer.image_size), new_rest as u64);
+        assert_eq!(
+            u64::from_be_bytes(footer.vbmeta_offset),
+            (new_rest + 128) as u64
+        );
+    }
+
+    #[test]
+    fn find_tail_trailer_respects_window_and_gap() {
+        let gap = TAIL_ZERO_GAP_MIN;
+        // Gap one byte short of the minimum.
+        let mut buf = vec![1u8; 10];
+        buf.resize(10 + gap - 1, 0);
+        buf.push(2);
+        assert_eq!(find_tail_trailer(&buf, buf.len(), 0), None);
+        // Exactly the minimum gap.
+        buf.insert(10, 0);
+        assert_eq!(find_tail_trailer(&buf, buf.len(), 0), Some(10 + gap));
+        // Data at or below the protected end is never split.
+        assert_eq!(find_tail_trailer(&buf, buf.len(), buf.len()), None);
+        // Too many zeros after the last non-zero byte.
+        let mut far = buf.clone();
+        far.resize(buf.len() + TAIL_SCAN_WINDOW + 1, 0);
+        assert_eq!(find_tail_trailer(&far, buf.len(), 0), None);
+        // A gap that continues below the scan window still counts.
+        let mut wide = vec![1u8; 10];
+        wide.resize(10 + gap, 0);
+        wide.resize(10 + gap + TAIL_SCAN_WINDOW - 100, 3);
+        let last = wide.len();
+        assert_eq!(find_tail_trailer(&wide, last, 0), Some(10 + gap));
+        // ... but not past the protected end.
+        assert_eq!(find_tail_trailer(&wide, last, 20), None);
+    }
+
+    #[test]
+    fn avb_rejections_use_upstream_messages_and_write_nothing() {
+        let (image, rest) = avb_boot_image(4);
+        let footer = image.len() - AVB_FOOTER_SIZE;
+        let cases: [(usize, u64, &str); 4] = [
+            (
+                12,
+                (rest - 1) as u64,
+                "AVB image_size does not cover the kernel",
+            ),
+            (20, u64::MAX, "AVB vbmeta_offset points outside the image"),
+            (28, u64::MAX - 1, "AVB vbmeta_size does not fit the image"),
+            (
+                20,
+                (rest + 8) as u64,
+                "AVB vbmeta_offset does not point at a vbmeta image",
+            ),
+        ];
+        for (field, value, message) in cases {
+            let mut bad = image.clone();
+            bad[footer + field..footer + field + 8].copy_from_slice(&value.to_be_bytes());
+            if message.contains("vbmeta image") {
+                bad[rest + 8..rest + 12].copy_from_slice(b"NOPE");
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.img");
+            let output = dir.path().join("out.img");
+            std::fs::write(&input, bad).unwrap();
+            let err = repack_bootimg_mem(&input, &vec![b'N'; 5000], &output).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains(message), "{text}");
+            assert!(
+                text.contains("refusing to write a broken AVB footer"),
+                "{text}"
+            );
+            assert!(!output.exists());
         }
     }
 
