@@ -8,11 +8,13 @@
 
 pub mod bootimg;
 pub mod cli;
+pub mod http_range;
 pub mod image;
 pub mod insn;
 pub mod kallsym;
 pub mod kpm;
 pub mod patch;
+pub mod payload;
 pub mod preset;
 pub mod symbol;
 pub mod x86_64;

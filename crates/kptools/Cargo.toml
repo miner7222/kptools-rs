@@ -24,6 +24,12 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
 lzma-rust2 = "0.20"
 zstd = "0.13"
 zopfli = { version = "0.8", default-features = false, features = ["gzip", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+schannel = "0.1"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rcgen = "0.14"

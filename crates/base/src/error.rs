@@ -19,6 +19,8 @@ pub enum Error {
     BadKpm(String),
     #[error("malformed boot image: {0}")]
     BadBootimg(String),
+    #[error("malformed OTA payload: {0}")]
+    BadPayload(String),
     #[error("kallsym parse error: {0}")]
     Kallsym(String),
     #[error("instruction encode error: {0}")]
@@ -50,6 +52,9 @@ impl Error {
     }
     pub fn bad_bootimg(msg: impl Into<String>) -> Self {
         Self::BadBootimg(msg.into())
+    }
+    pub fn bad_payload(msg: impl Into<String>) -> Self {
+        Self::BadPayload(msg.into())
     }
     pub fn kallsym(msg: impl Into<String>) -> Self {
         Self::Kallsym(msg.into())
