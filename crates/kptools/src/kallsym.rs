@@ -59,6 +59,10 @@ pub struct Kallsym {
     pub approx_addresses_or_offsets_offset: i32,
     pub approx_addresses_or_offsets_end: i32,
     pub approx_addresses_or_offsets_num: i32,
+    /// kallsyms_addresses[] only: bytes of zero (unrelocated stub) entries at
+    /// the table head. The image is never rewritten, so readers of the table
+    /// head add this before taking the base.
+    pub zero_prefix_bytes: i32,
     pub marker_num: i32,
     pub try_relo: bool,
     pub relo_applied: bool,
@@ -97,6 +101,7 @@ impl Default for Kallsym {
             approx_addresses_or_offsets_offset: 0,
             approx_addresses_or_offsets_end: 0,
             approx_addresses_or_offsets_num: 0,
+            zero_prefix_bytes: 0,
             marker_num: 0,
             try_relo: false,
             relo_applied: false,
@@ -771,31 +776,109 @@ fn find_names(info: &mut Kallsym, img: &[u8]) -> Result<()> {
     Err(Error::kallsym("find kallsyms_names error"))
 }
 
+/// Base address for a kallsyms_addresses[] candidate at `pos`. A position
+/// inside the recorded zero prefix behaves like the first entry after it.
+fn get_addresses_table_base(info: &Kallsym, img: &[u8], pos: i32, elem: usize) -> u64 {
+    let mut base_pos = pos as i64;
+    let head = info.approx_addresses_or_offsets_offset as i64;
+    if !info.has_relative_base
+        && info.zero_prefix_bytes > 0
+        && base_pos >= head
+        && base_pos < head + info.zero_prefix_bytes as i64
+    {
+        base_pos = head + info.zero_prefix_bytes as i64;
+    }
+    if base_pos < 0 || base_pos + elem as i64 > img.len() as i64 {
+        return 0;
+    }
+    uint_unpack(&img[base_pos as usize..], elem, info.is_be)
+}
+
 fn find_num_syms(info: &mut Kallsym, img: &[u8]) -> Result<()> {
-    const GAP: i32 = 10;
+    const GAP: i64 = 10;
+    const ELEM: i64 = 4;
+    let approx_end = info.kallsyms_names_offset as i64;
     let approx = info.approx_addresses_or_offsets_num;
-    let mut cand = info.kallsyms_names_offset;
-    while cand > info.kallsyms_names_offset - 4096 {
-        if cand >= 0 && cand as usize + 4 <= img.len() {
-            let n = int_unpack(&img[cand as usize..], 4, info.is_be) as i32;
-            if n != 0 && (n - approx).abs() <= GAP {
-                info.kallsyms_num_syms = n;
-                info.kallsyms_num_syms_offset = cand;
+    let imglen = img.len() as i64;
+    // retry_relo() may run this more than once on the same state.
+    info.zero_prefix_bytes = 0;
+    info.kallsyms_num_syms = 0;
+    info.kallsyms_num_syms_offset = 0;
+    let mut num_syms_offset = 0i32;
+    let mut num_syms = 0i32;
+    let candidate_start = approx_end - 4096;
+
+    // Pass 1: the counts in kallsyms_names and kallsyms_addresses[] agree.
+    let mut cand = approx_end;
+    while cand >= 0 && cand > candidate_start {
+        if cand + ELEM <= imglen {
+            let val = int_unpack(&img[cand as usize..], ELEM as usize, info.is_be);
+            if val > 0 && (approx as i64 - val).abs() <= GAP {
+                num_syms_offset = cand as i32;
+                num_syms = val as i32;
                 break;
             }
         }
-        cand -= 4;
+        cand -= ELEM;
     }
-    if info.kallsyms_num_syms_offset == 0 || info.kallsyms_num_syms == 0 {
-        info.kallsyms_num_syms = approx - GAP;
+
+    // Pass 2: kallsyms_addresses[] may start with a run of zero entries
+    // (stubs whose relocation was dropped) that the monotonic scan skipped.
+    // Recover the real head from the table end, only recording the prefix.
+    let elem = addresses_elem_size(info) as i64;
+    if num_syms_offset == 0 && !info.has_relative_base && elem == 8 {
+        let mut cand = approx_end;
+        while cand >= 0 && cand > candidate_start {
+            if cand + ELEM > imglen {
+                cand -= ELEM;
+                continue;
+            }
+            let val = int_unpack(&img[cand as usize..], ELEM as usize, info.is_be);
+            cand -= ELEM;
+            if val <= 0x100 {
+                continue;
+            }
+            let implied = info.approx_addresses_or_offsets_end as i64 - val * elem;
+            let delta = implied - info.approx_addresses_or_offsets_offset as i64;
+            if !(-0x1000..=0).contains(&delta) {
+                continue;
+            }
+            let prefix_bytes = -delta;
+            if prefix_bytes <= 0 || prefix_bytes % elem != 0 {
+                continue;
+            }
+            if implied < 0 || implied + prefix_bytes > imglen {
+                continue;
+            }
+            // A zero tail of the previous table is not a prefix of this one.
+            let all_zero = (0..prefix_bytes).step_by(elem as usize).all(|off| {
+                uint_unpack(&img[(implied + off) as usize..], elem as usize, info.is_be) == 0
+            });
+            if !all_zero {
+                continue;
+            }
+            num_syms_offset = (cand + ELEM) as i32;
+            num_syms = val as i32;
+            info.zero_prefix_bytes = prefix_bytes as i32;
+            info.approx_addresses_or_offsets_offset = implied as i32;
+            info.approx_addresses_or_offsets_num = num_syms;
+            logi!(
+                "kallsyms_addresses has a 0x{:x} byte zero prefix, table head 0x{:08x} (kept as-is)",
+                info.zero_prefix_bytes,
+                implied as i32
+            );
+            break;
+        }
+    }
+
+    if num_syms_offset != 0 {
+        info.kallsyms_num_syms = num_syms;
+        info.kallsyms_num_syms_offset = num_syms_offset;
+        logi!("kallsyms_num_syms offset: 0x{num_syms_offset:08x}, value: 0x{num_syms:08x}");
+    } else {
+        info.kallsyms_num_syms = approx - GAP as i32;
         logw!(
             "can't find kallsyms_num_syms, try: 0x{:08x}",
-            info.kallsyms_num_syms
-        );
-    } else {
-        logi!(
-            "kallsyms_num_syms offset: 0x{:08x}, value: 0x{:08x}",
-            info.kallsyms_num_syms_offset,
             info.kallsyms_num_syms
         );
     }
@@ -904,7 +987,15 @@ fn correct_addresses_or_offsets_by_banner(info: &mut Kallsym, img: &[u8]) -> Res
     for i in 0..info.banner_num {
         let target = info.linux_banner_offset[i as usize];
         let mut p = info.approx_addresses_or_offsets_offset;
-        let end = p + 4096 + elem as i32;
+        // Keep the candidate base and the indexed banner entry inside the
+        // table and the image.
+        let table_end = (info.approx_addresses_or_offsets_end as i64).min(img.len() as i64);
+        let last_candidate = table_end - (index as i64 + 1) * elem as i64;
+        let end64 = (p as i64 + 4096 + elem as i64).min(last_candidate + 1);
+        if end64 <= p as i64 {
+            continue;
+        }
+        let end = end64 as i32;
         while p < end {
             if p < 0 {
                 p = end;
@@ -929,7 +1020,7 @@ fn correct_addresses_or_offsets_by_banner(info: &mut Kallsym, img: &[u8]) -> Res
                 p += elem as i32;
                 continue;
             }
-            let base = uint_unpack(&img[p as usize..], elem, info.is_be);
+            let base = get_addresses_table_base(info, img, p, elem);
             let value = uint_unpack(&img[entry..], elem, info.is_be);
             if value.wrapping_sub(base) as i32 == target {
                 break;
@@ -949,7 +1040,7 @@ fn correct_addresses_or_offsets_by_banner(info: &mut Kallsym, img: &[u8]) -> Res
         logi!("kallsyms_offsets offset: 0x{p:08x}");
     } else {
         info.kallsyms_addresses_offset = p;
-        info.kernel_base = uint_unpack(&img[p as usize..], elem, info.is_be);
+        info.kernel_base = get_addresses_table_base(info, img, p, elem);
         logi!("kallsyms_addresses offset: 0x{p:08x}");
         logi!("kernel base address: 0x{:x}", info.kernel_base);
     }
@@ -993,11 +1084,8 @@ fn correct_addresses_or_offsets_by_vectors(info: &mut Kallsym, img: &[u8]) -> Re
     } as usize;
     let mut bases = vec![0u64];
     if !info.has_relative_base {
-        bases[0] = uint_unpack(
-            &img[info.approx_addresses_or_offsets_offset as usize..],
-            elem,
-            info.is_be,
-        );
+        bases[0] =
+            get_addresses_table_base(info, img, info.approx_addresses_or_offsets_offset, elem);
         if info.kernel_base != 0 {
             bases.push(info.kernel_base);
         }
@@ -1152,12 +1240,31 @@ pub fn get_symbol_index_offset(info: &Kallsym, img: &[u8], index: i32) -> i32 {
     } else {
         (addresses_elem_size(info), info.kallsyms_addresses_offset)
     };
-    let at = pos as usize + index as usize * elem as usize;
-    if info.has_relative_base {
-        decode_relative_symbol_offset(info, &img[at..])
-    } else {
-        uint_unpack(&img[at..], elem as usize, info.is_be).wrapping_sub(info.kernel_base) as i32
+    if index < 0 || index >= info.kallsyms_num_syms {
+        return -1;
     }
+    let entry_pos = pos as i64 + index as i64 * elem as i64;
+    if entry_pos < 0 || entry_pos + elem as i64 > i32::MAX as i64 {
+        return -1;
+    }
+    // Out of the buffer is undefined in C; report it as an invalid offset.
+    if entry_pos + elem as i64 > img.len() as i64 {
+        return -1;
+    }
+    let at = entry_pos as usize;
+    if info.has_relative_base {
+        return decode_relative_symbol_offset(info, &img[at..]);
+    }
+    let target = uint_unpack(&img[at..], elem as usize, info.is_be);
+    // A zero-prefix stub has no resolved address: report a neutral offset
+    // instead of wrapping 0 - kernel_base.
+    if target == 0
+        && info.zero_prefix_bytes > 0
+        && (index as i64 * elem as i64) < info.zero_prefix_bytes as i64
+    {
+        return 0;
+    }
+    target.wrapping_sub(info.kernel_base) as i32
 }
 
 pub fn get_symbol_offset(info: &Kallsym, img: &[u8], symbol: &str) -> Option<i32> {
@@ -1213,6 +1320,46 @@ where
         }
     }
     Ok(())
+}
+
+/// Locates the kernel's BTF blob (CONFIG_DEBUG_INFO_BTF) by its header magic,
+/// validating the header to reject false positives. Returns `(start, size)`,
+/// or `Err(1)` when no valid blob exists.
+pub fn find_btf_blob(img: &[u8]) -> std::result::Result<(usize, usize), i32> {
+    // magic 0xeb9f (LE) + version 1
+    const MAGIC: [u8; 4] = [0x9f, 0xeb, 0x01, 0x00];
+    const HDR_MIN: usize = 24;
+    let rd = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap()) as u64;
+    let mut off = 0usize;
+    while off + HDR_MIN <= img.len() {
+        let Some(rel) = find_substr(&img[off..], &MAGIC) else {
+            break;
+        };
+        let o = off + rel;
+        // A header running past the image cannot satisfy the bounds below.
+        if o + HDR_MIN <= img.len() {
+            let hdr_len = rd(o + 4);
+            let type_off = rd(o + 8);
+            let type_len = rd(o + 12);
+            let str_off = rd(o + 16);
+            let str_len = rd(o + 20);
+            // offsets are relative to the end of the header
+            let str_end = hdr_len + str_off + str_len;
+            let ok = hdr_len >= HDR_MIN as u64
+                && type_off == 0
+                && type_len > 0
+                && str_len > 0
+                && type_off + type_len <= str_off
+                && o as u64 + str_end <= img.len() as u64
+                // the string section starts with a NUL
+                && img[o + (hdr_len + str_off) as usize] == 0;
+            if ok {
+                return Ok((o, str_end as usize));
+            }
+        }
+        off = o + MAGIC.len();
+    }
+    Err(1)
 }
 
 pub fn find_ikconfig_blob(img: &[u8]) -> std::result::Result<(usize, usize), i32> {
@@ -1392,5 +1539,136 @@ mod tests {
         info.kallsyms_token_table[0] = 64;
         assert!(correct_addresses_or_offsets_by_banner(&mut info, &img).is_err());
         assert_eq!(info.symbol_banner_idx, -1);
+    }
+
+    fn btf_blob(type_len: u32, str_len: u32) -> Vec<u8> {
+        let mut b = vec![0x9f, 0xeb, 0x01, 0x00];
+        for v in [24u32, 0, type_len, type_len, str_len] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.resize(24 + (type_len + str_len) as usize, 0xaa);
+        b[24 + type_len as usize] = 0;
+        b
+    }
+
+    #[test]
+    fn find_btf_blob_found_after_false_positive() {
+        let mut img = vec![0u8; 0x40];
+        // magic with a bad header (type_off != 0) must be skipped
+        img.extend_from_slice(&[0x9f, 0xeb, 0x01, 0x00, 24, 0, 0, 0, 4, 0, 0, 0]);
+        img.resize(0x80, 0);
+        let start = img.len();
+        let blob = btf_blob(0x10, 0x20);
+        img.extend_from_slice(&blob);
+        img.extend_from_slice(&[0x55; 16]);
+        assert_eq!(find_btf_blob(&img), Ok((start, 24 + 0x30)));
+    }
+
+    #[test]
+    fn find_btf_blob_not_found() {
+        assert_eq!(find_btf_blob(&[0u8; 256]), Err(1));
+        // string section not starting with NUL
+        let mut blob = btf_blob(0x10, 0x20);
+        blob[24 + 0x10] = b'x';
+        assert_eq!(find_btf_blob(&blob), Err(1));
+        // string section running past the image
+        let blob = btf_blob(0x10, 0x20);
+        assert_eq!(find_btf_blob(&blob[..blob.len() - 1]), Err(1));
+        // magic too close to the end to hold a header
+        let mut img = vec![0u8; 40];
+        img[30..34].copy_from_slice(&[0x9f, 0xeb, 0x01, 0x00]);
+        assert_eq!(find_btf_blob(&img), Err(1));
+    }
+
+    /// kallsyms_addresses[] of `num` 8-byte entries starting with `zeros`
+    /// zero stubs, followed by kallsyms_num_syms (4 bytes) and the names.
+    fn zero_prefix_layout(zeros: usize, num: usize) -> (Vec<u8>, Kallsym, i32) {
+        const BASE: u64 = 0xffff_ffc0_0800_0000;
+        let head = 0x100usize;
+        let mut img = vec![0u8; head];
+        for i in 0..num {
+            let v = if i < zeros {
+                0
+            } else {
+                BASE + (i as u64) * 0x10
+            };
+            img.extend_from_slice(&v.to_le_bytes());
+        }
+        let table_end = img.len();
+        img.extend_from_slice(&(num as u32).to_le_bytes());
+        img.extend_from_slice(&[0u8; 4]);
+        let names = img.len();
+        img.resize(names + 0x40, 0);
+        let info = Kallsym {
+            asm_ptr_size: 8,
+            asm_long_size: 4,
+            kallsyms_names_offset: names as i32,
+            // the monotonic scan starts after the zero run
+            approx_addresses_or_offsets_offset: (head + zeros * 8) as i32,
+            approx_addresses_or_offsets_end: table_end as i32,
+            approx_addresses_or_offsets_num: (num - zeros) as i32,
+            ..Default::default()
+        };
+        (img, info, head as i32)
+    }
+
+    #[test]
+    fn zero_prefix_recovered_without_touching_image() {
+        // 0x200 symbols but only 0x1e0 scanned: pass 1 rejects the real count
+        let (img, mut info, head) = zero_prefix_layout(0x20, 0x200);
+        let before = img.clone();
+        find_num_syms(&mut info, &img).unwrap();
+        assert_eq!(img, before);
+        assert_eq!(info.kallsyms_num_syms, 0x200);
+        assert_eq!(
+            info.kallsyms_num_syms_offset,
+            info.kallsyms_names_offset - 8
+        );
+        assert_eq!(info.zero_prefix_bytes, 0x20 * 8);
+        assert_eq!(info.approx_addresses_or_offsets_offset, head);
+        assert_eq!(info.approx_addresses_or_offsets_num, 0x200);
+
+        // the table base skips the zero run, for any position inside it
+        let first = 0xffff_ffc0_0800_0000 + 0x20 * 0x10;
+        assert_eq!(get_addresses_table_base(&info, &img, head, 8), first);
+        assert_eq!(get_addresses_table_base(&info, &img, head + 8, 8), first);
+        let after = head + 0x21 * 8;
+        assert_eq!(
+            get_addresses_table_base(&info, &img, after, 8),
+            first + 0x10
+        );
+
+        // stubs resolve to a neutral offset, real entries relative to base
+        info.kallsyms_addresses_offset = head;
+        info.kernel_base = first;
+        assert_eq!(get_symbol_index_offset(&info, &img, 0), 0);
+        assert_eq!(get_symbol_index_offset(&info, &img, 0x21), 0x10);
+        assert_eq!(get_symbol_index_offset(&info, &img, 0x200), -1);
+        assert_eq!(get_symbol_index_offset(&info, &img, -1), -1);
+
+        // a retry starts from a clean state
+        let (img2, mut info2, _) = zero_prefix_layout(0, 0x200);
+        info2.zero_prefix_bytes = 0x40;
+        find_num_syms(&mut info2, &img2).unwrap();
+        assert_eq!(info2.zero_prefix_bytes, 0);
+        assert_eq!(info2.kallsyms_num_syms, 0x200);
+    }
+
+    #[test]
+    fn zero_prefix_rejects_nonzero_run() {
+        let (mut img, mut info, head) = zero_prefix_layout(0x20, 0x200);
+        // the bytes in front of the scanned head belong to another table
+        img[head as usize + 8] = 1;
+        find_num_syms(&mut info, &img).unwrap();
+        assert_eq!(info.zero_prefix_bytes, 0);
+        assert_eq!(info.kallsyms_num_syms_offset, 0);
+        assert_eq!(info.kallsyms_num_syms, 0x1e0 - 10);
+
+        // kallsyms_offsets[]: zero is a valid entry, no recovery
+        let (img, mut info, _) = zero_prefix_layout(0x20, 0x200);
+        info.has_relative_base = true;
+        find_num_syms(&mut info, &img).unwrap();
+        assert_eq!(info.zero_prefix_bytes, 0);
+        assert_eq!(info.kallsyms_num_syms_offset, 0);
     }
 }

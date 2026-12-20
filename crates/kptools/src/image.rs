@@ -134,6 +134,17 @@ pub fn get_kernel_info(img: &[u8]) -> Result<KernelInfo> {
     Ok(info)
 }
 
+/// Writes `size` into the header image_size field in the kernel's byte order.
+pub fn kernel_resize(info: &KernelInfo, img: &mut [u8], size: i32) {
+    let ksize = size as i64 as u64;
+    let bytes = if info.is_be != 0 {
+        ksize.to_be_bytes()
+    } else {
+        ksize.to_le_bytes()
+    };
+    img[16..24].copy_from_slice(&bytes);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

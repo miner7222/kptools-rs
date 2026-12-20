@@ -25,8 +25,8 @@ pub const CONFIG_FLAG_X86_64: u64 = 1 << 2;
 pub const KP_X86_ENTRY_OFFSET: usize = 0x600;
 
 pub const KP_VERSION_MAJOR: u8 = 0;
-pub const KP_VERSION_MINOR: u8 = 13;
-pub const KP_VERSION_PATCH: u8 = 8;
+pub const KP_VERSION_MINOR: u8 = 14;
+pub const KP_VERSION_PATCH: u8 = 0;
 pub const KP_VERSION_U32: u32 = pack_version(KP_VERSION_MAJOR, KP_VERSION_MINOR, KP_VERSION_PATCH);
 
 pub const MAP_SYMBOL_NUM: usize = 7;
@@ -232,7 +232,7 @@ pub struct PatchExtraItem {
     pub pad: [u8; PATCH_EXTRA_ITEM_LEN - EXTRA_ITEM_FIXED],
 }
 
-pub const SETUP_PRESERVE_REMAINING: usize = SETUP_PRESERVE_LEN - 32;
+pub const SETUP_PRESERVE_REMAINING: usize = SETUP_PRESERVE_LEN - 48;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -259,6 +259,8 @@ pub struct SetupPreset {
     pub symbol_lookup_anchor_offset: i64,
     pub kconfig_offset: i64,
     pub kconfig_size: i64,
+    pub btf_offset: i64,
+    pub btf_size: i64,
     pub preserve: [u8; SETUP_PRESERVE_REMAINING],
     pub patch_config: PatchConfig,
     pub additional: [u8; ADDITIONAL_LEN],
@@ -345,6 +347,19 @@ mod tests {
             root_off + ROOT_SUPER_KEY_HASH_LEN + 24
         );
         assert_eq!(
+            offset_of!(SetupPreset, btf_offset),
+            offset_of!(SetupPreset, kconfig_size) + 8
+        );
+        assert_eq!(
+            offset_of!(SetupPreset, btf_size),
+            offset_of!(SetupPreset, btf_offset) + 8
+        );
+        assert_eq!(
+            offset_of!(SetupPreset, preserve),
+            root_off + ROOT_SUPER_KEY_HASH_LEN + 48
+        );
+        assert_eq!(SETUP_PRESERVE_REMAINING, SETUP_PRESERVE_LEN - 48);
+        assert_eq!(
             offset_of!(SetupPreset, patch_config),
             root_off + ROOT_SUPER_KEY_HASH_LEN + SETUP_PRESERVE_LEN
         );
@@ -377,9 +392,9 @@ mod tests {
     }
 
     #[test]
-    fn version_pack_matches_0138() {
-        assert_eq!(KP_VERSION_U32, 0x0d08);
-        assert_eq!(VersionT::new(0, 13, 8).as_u32(), 0x0d08);
+    fn version_pack_matches_0140() {
+        assert_eq!(KP_VERSION_U32, 0x0e00);
+        assert_eq!(VersionT::new(0, 14, 0).as_u32(), 0x0e00);
     }
 
     #[test]

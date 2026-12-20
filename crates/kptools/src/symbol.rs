@@ -61,7 +61,9 @@ fn align_ceil(v: i32, a: i32) -> i32 {
 const NOP_INSN: u32 = 0xD503_201F;
 const PAC_MASK: u32 = 0xFFFF_FD1F;
 const PAC_PATTERN: u32 = 0xD503_211F;
-const PAC_INSN: u32 = 0xD503_233F;
+const PACIASP: u32 = 0xD503_233F;
+const PACIBSP: u32 = 0xD503_237F;
+const BTI_C: u32 = 0xD503_245F;
 
 pub fn is_usable_symbol_offset(offset: i32, imglen: i32) -> bool {
     imglen >= 0x1000 && offset > 0 && offset <= imglen - 0x1000
@@ -138,70 +140,65 @@ fn get_map_anchor_offset(info: &Kallsym, img: &[u8], imglen: i32) -> Result<(i32
     Err(Error::kallsym("no usable map anchor symbol"))
 }
 
+/// Selects the map hole. Returns `(map_start, max_size, pac_end)`, where
+/// `pac_end` is the text symbol boundary the PAC rewrite ran up to (for
+/// non-GKI kernels it equals `map_start`: nothing was rewritten).
 pub fn select_map_area(
     info: &Kallsym,
     img: &mut [u8],
     imglen: i32,
     is_gki: bool,
-) -> Result<(i32, i32)> {
+) -> Result<(i32, i32, i32)> {
     let (addr, selected) = get_map_anchor_offset(info, img, imglen)?;
     logi!("select map anchor: {selected}, offset: 0x{addr:08x}");
 
     // The hole must fit the whole map section so `map_prepare` cannot copy past
     // the NOP-synchronized area.
+    let hole_size = MAP_MAX_SIZE as i32;
     if !is_gki {
-        return Ok((align_ceil(addr, 16), MAP_MAX_SIZE as i32));
+        let map_start = align_ceil(addr, 16);
+        return Ok((map_start, hole_size, map_start));
     }
 
     let map_start = align_floor(addr, 16);
-    let max_size = MAP_MAX_SIZE as i32;
+    if hole_size <= 0 || map_start > imglen - hole_size || addr & 3 != 0 {
+        return Err(Error::kallsym("map hole exceeds kernel image"));
+    }
+    // A hole may end inside a function: finish that function's rewrite up to
+    // the next text symbol at or after hole_end, which itself stays untouched.
+    let hole_end = map_start + hole_size;
+    let mut symbol_end = imglen;
+    on_each_symbol(info, img, |_i, ty, _sym, offset| {
+        if matches!(ty, b't' | b'T' | b'w' | b'W') && offset >= hole_end && offset < symbol_end {
+            symbol_end = offset;
+        }
+        0
+    })?;
+    if symbol_end == imglen || symbol_end & 3 != 0 {
+        return Err(Error::kallsym(
+            "no bounded text symbol end for map PAC rewrite",
+        ));
+    }
+
     let mut count = 0_u32;
-    let mut first_pac_seen = false;
-    let mut last_pos = 0_u32;
-    let mut i = 0_i32;
-    while i < max_size {
-        let at = (addr + i) as usize;
-        if at + 4 > img.len() {
-            break;
-        }
+    let mut offset = addr;
+    while offset + 4 <= symbol_end {
+        let at = offset as usize;
         let insn = u32::from_le_bytes(img[at..at + 4].try_into().unwrap());
-        if !first_pac_seen && insn == PAC_INSN && i < 20 {
-            first_pac_seen = true;
-        }
         if insn & PAC_MASK == PAC_PATTERN {
-            last_pos = i as u32;
             count += 1;
-            img[at..at + 4].copy_from_slice(&NOP_INSN.to_le_bytes());
+            // PACIASP/PACIBSP are also BTI landing pads: keep one.
+            let new = if insn == PACIASP || insn == PACIBSP {
+                BTI_C
+            } else {
+                NOP_INSN
+            };
+            img[at..at + 4].copy_from_slice(&new.to_le_bytes());
         }
-        i += 4;
+        offset += 4;
     }
-    if !first_pac_seen {
-        logi!("no first pac instruction found");
-    }
-    if !count.is_multiple_of(2) {
-        logi!("pac verify not pair pos: {last_pos:x} count: {count}");
-        let mut second_pos = 0_i32;
-        let mut j = max_size;
-        while j < max_size * 2 {
-            let at = (addr + j) as usize;
-            if at + 4 > img.len() {
-                break;
-            }
-            let insn = u32::from_le_bytes(img[at..at + 4].try_into().unwrap());
-            if insn & PAC_MASK == PAC_PATTERN {
-                second_pos = j;
-                break;
-            }
-            j += 4;
-        }
-        logi!("second_pos: {second_pos:x}");
-        // Upstream NOPs addr+second_pos unconditionally (second_pos defaults 0).
-        let at = (addr + second_pos) as usize;
-        if at + 4 <= img.len() {
-            img[at..at + 4].copy_from_slice(&NOP_INSN.to_le_bytes());
-        }
-    }
-    Ok((map_start, max_size))
+    logi!("rewrote {count} PAC hints through text symbol boundary: 0x{symbol_end:08x}");
+    Ok((map_start, hole_size, symbol_end))
 }
 
 pub fn fillin_map_symbol(info: &Kallsym, img: &[u8]) -> Result<MapSymbol> {
@@ -220,7 +217,12 @@ pub fn fillin_map_symbol(info: &Kallsym, img: &[u8]) -> Result<MapSymbol> {
         symbol.memblock_reserve_relo =
             get_symbol_offset_exit(info, img, "__memblock_reserve")? as u64;
     }
-    symbol.memblock_free_relo = get_symbol_offset_exit(info, img, "memblock_free")? as u64;
+    // map.c frees a physical address; newer kernels name that ABI
+    // memblock_phys_free and keep memblock_free for virtual pointers.
+    symbol.memblock_free_relo = get_symbol_offset_zero(info, img, "memblock_phys_free") as u64;
+    if symbol.memblock_free_relo == 0 {
+        symbol.memblock_free_relo = get_symbol_offset_exit(info, img, "memblock_free")? as u64;
+    }
     symbol.memblock_mark_nomap_relo =
         get_symbol_offset_zero(info, img, "memblock_mark_nomap") as u64;
     symbol.memblock_phys_alloc_relo =
@@ -350,6 +352,132 @@ mod tests {
         assert!(is_usable_symbol_offset(0x1000, 0x3000));
         assert!(!is_usable_symbol_offset(0x2800, 0x3000));
         assert!(is_usable_symbol_offset(0x2000, 0x3000));
+    }
+
+    const IMGLEN: usize = 0x4000;
+    const ANCHOR: i32 = 0x1000;
+    const HOLE_END: i32 = ANCHOR + MAP_MAX_SIZE as i32;
+    const AUTIASP: u32 = 0xD503_23BF;
+
+    /// Image with a one-token-per-symbol kallsyms table at 0x3000 holding
+    /// the map anchor plus `extra` (type, name, offset) symbols.
+    fn map_kernel(extra: &[(u8, &str, i32)]) -> (Vec<u8>, Kallsym) {
+        const BASE: u64 = 0xffff_ffc0_0800_0000;
+        let mut syms = vec![(b'T', "tcp_init_sock", ANCHOR)];
+        syms.extend_from_slice(extra);
+        let mut img = vec![0u8; IMGLEN];
+        let mut info = Kallsym {
+            asm_ptr_size: 8,
+            asm_long_size: 4,
+            kallsyms_num_syms: syms.len() as i32,
+            kernel_base: BASE,
+            ..Default::default()
+        };
+        let mut tokens = 0x3000;
+        let names = 0x3800;
+        let addrs = 0x3c00;
+        info.kallsyms_names_offset = names as i32;
+        info.kallsyms_addresses_offset = addrs as i32;
+        for (i, (ty, name, off)) in syms.iter().enumerate() {
+            info.kallsyms_token_table[i] = tokens as i32;
+            img[tokens] = *ty;
+            img[tokens + 1..tokens + 1 + name.len()].copy_from_slice(name.as_bytes());
+            tokens += name.len() + 2;
+            img[names + i * 2] = 1;
+            img[names + i * 2 + 1] = i as u8;
+            let addr = BASE + *off as u64;
+            img[addrs + i * 8..addrs + i * 8 + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+        (img, info)
+    }
+
+    fn put(img: &mut [u8], off: i32, insn: u32) {
+        img[off as usize..off as usize + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+
+    fn get(img: &[u8], off: i32) -> u32 {
+        u32::from_le_bytes(img[off as usize..off as usize + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn map_pac_rewrite_stops_at_text_boundary() {
+        let boundary = HOLE_END + 0x40;
+        let (mut img, info) = map_kernel(&[
+            (b'd', "some_data", HOLE_END + 0x10),
+            (b'T', "next_func", boundary),
+            (b't', "earlier_func", HOLE_END - 0x100),
+        ]);
+        put(&mut img, ANCHOR, PACIASP);
+        put(&mut img, ANCHOR + 0x100, PACIBSP);
+        put(&mut img, ANCHOR + 0x200, AUTIASP);
+        put(&mut img, HOLE_END + 0x3c, AUTIASP);
+        put(&mut img, boundary, PACIASP);
+        let r = select_map_area(&info, &mut img, IMGLEN as i32, true).unwrap();
+        assert_eq!(r, (ANCHOR, MAP_MAX_SIZE as i32, boundary));
+        assert_eq!(get(&img, ANCHOR), BTI_C);
+        assert_eq!(get(&img, ANCHOR + 0x100), BTI_C);
+        assert_eq!(get(&img, ANCHOR + 0x200), NOP_INSN);
+        assert_eq!(get(&img, HOLE_END + 0x3c), NOP_INSN);
+        // the next function starts at the boundary and stays untouched
+        assert_eq!(get(&img, boundary), PACIASP);
+    }
+
+    #[test]
+    fn map_pac_rewrite_honours_weak_and_exact_boundary() {
+        let (mut img, info) = map_kernel(&[
+            (b'T', "far_func", HOLE_END + 0x80),
+            (b'W', "weak_func", HOLE_END + 0x20),
+        ]);
+        put(&mut img, HOLE_END + 0x20, PACIASP);
+        let r = select_map_area(&info, &mut img, IMGLEN as i32, true).unwrap();
+        assert_eq!(r.2, HOLE_END + 0x20);
+        assert_eq!(get(&img, HOLE_END + 0x20), PACIASP);
+
+        let (mut img, info) = map_kernel(&[(b't', "next_func", HOLE_END)]);
+        put(&mut img, HOLE_END - 4, AUTIASP);
+        put(&mut img, HOLE_END, PACIASP);
+        let r = select_map_area(&info, &mut img, IMGLEN as i32, true).unwrap();
+        assert_eq!(r.2, HOLE_END);
+        assert_eq!(get(&img, HOLE_END - 4), NOP_INSN);
+        assert_eq!(get(&img, HOLE_END), PACIASP);
+    }
+
+    #[test]
+    fn map_pac_rewrite_needs_bounded_aligned_end() {
+        // only data after the hole: no text boundary
+        let (mut img, info) = map_kernel(&[(b'D', "data", HOLE_END + 0x10)]);
+        put(&mut img, ANCHOR, PACIASP);
+        assert!(select_map_area(&info, &mut img, IMGLEN as i32, true).is_err());
+        assert_eq!(get(&img, ANCHOR), PACIASP);
+
+        let (mut img, info) = map_kernel(&[(b'T', "odd", HOLE_END + 2)]);
+        assert!(select_map_area(&info, &mut img, IMGLEN as i32, true).is_err());
+
+        // non-GKI kernels map from the anchor without rewriting
+        let (mut img, info) = map_kernel(&[]);
+        put(&mut img, ANCHOR, PACIASP);
+        let r = select_map_area(&info, &mut img, IMGLEN as i32, false).unwrap();
+        assert_eq!(r, (ANCHOR, MAP_MAX_SIZE as i32, ANCHOR));
+        assert_eq!(get(&img, ANCHOR), PACIASP);
+    }
+
+    #[test]
+    fn map_memblock_free_prefers_phys_variant() {
+        let (img, info) = map_kernel(&[
+            (b'T', "memblock_reserve", 0x1200),
+            (b'T', "memblock_free", 0x1300),
+            (b'T', "memblock_phys_free", 0x1400),
+            (b'T', "memblock_alloc_try_nid", 0x1500),
+        ]);
+        let relo = fillin_map_symbol(&info, &img).unwrap().memblock_free_relo;
+        assert_eq!(relo, 0x1400);
+        let (img, info) = map_kernel(&[
+            (b'T', "memblock_reserve", 0x1200),
+            (b'T', "memblock_free", 0x1300),
+            (b'T', "memblock_alloc_try_nid", 0x1500),
+        ]);
+        let relo = fillin_map_symbol(&info, &img).unwrap().memblock_free_relo;
+        assert_eq!(relo, 0x1300);
     }
 
     #[test]

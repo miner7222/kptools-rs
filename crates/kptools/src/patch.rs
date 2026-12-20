@@ -7,10 +7,10 @@ use kptools_base::{
     logi, logw, Error, Result,
 };
 
-use crate::image::{get_kernel_info, KernelInfo};
+use crate::image::{get_kernel_info, kernel_resize, KernelInfo};
 use crate::insn::{relo_branch_func, write_b};
 use crate::kallsym::{
-    analyze_kallsym_info, dump_all_ikconfig, dump_all_symbols, find_ikconfig_blob,
+    analyze_kallsym_info, dump_all_ikconfig, dump_all_symbols, find_btf_blob, find_ikconfig_blob,
     find_linux_banner, ArchType, Kallsym,
 };
 use crate::kpm::get_kpm_info;
@@ -91,6 +91,15 @@ impl KernelFile {
 
 fn find_preset(kimg: &[u8]) -> Option<usize> {
     kimg.windows(MAGIC_LEN).position(|w| w == KP_MAGIC)
+}
+
+/// First magic in `kimg`, which must be followed by a whole preset.
+fn find_full_preset(kimg: &[u8]) -> Result<usize> {
+    let off = find_preset(kimg).ok_or_else(|| Error::bad_preset("not patched kernel image"))?;
+    if off + core::mem::size_of::<Preset>() > kimg.len() {
+        return Err(Error::bad_preset("truncated preset"));
+    }
+    Ok(off)
 }
 
 fn read_preset(kimg: &[u8], offset: usize) -> &Preset {
@@ -279,13 +288,44 @@ pub struct PatchedKimg {
     pub embed_items: Vec<PatchExtraItem>,
 }
 
+// arm64 Image header: image_size, the kernel's effective memory footprint.
+const ARM64_HDR_IMAGE_SIZE: usize = 16;
+
+/// Puts back the kernel's own image_size, kept in `setup.kernel_size`, after
+/// patching grew the header. Both fields are in kernel byte order, so a byte
+/// copy restores it; only a value smaller than the current header is accepted.
+/// Returns `(current, original)` when the header was changed.
+fn restore_header_image_size(kimg: &mut [u8], preset: &Preset) -> Option<(u64, u64)> {
+    let field = ARM64_HDR_IMAGE_SIZE..ARM64_HDR_IMAGE_SIZE + 8;
+    if kimg.len() < field.end {
+        return None;
+    }
+    let kernel_size = preset.setup.kernel_size;
+    let raw = kernel_size.to_ne_bytes();
+    let orig = u64::from_le_bytes(raw);
+    let cur = u64::from_le_bytes(kimg[field.clone()].try_into().unwrap());
+    if orig == 0 || orig >= cur {
+        return None;
+    }
+    kimg[field].copy_from_slice(&raw);
+    Some((cur, orig))
+}
+
+fn restore_header_image_size_logged(kimg: &mut [u8], preset: &Preset) {
+    if let Some((cur, orig)) = restore_header_image_size(kimg, preset) {
+        logi!("restore image_size 0x{cur:x} -> 0x{orig:x}");
+    }
+}
+
 pub fn parse_image_patch_info(kimg: &[u8]) -> Result<PatchedKimg> {
     let found = find_patched_preset(kimg);
     let mut restored = kimg.to_vec();
     if let Some((preset_off, _)) = found {
-        let backup = preset_header_backup(read_preset(kimg, preset_off));
+        let old_preset = *read_preset(kimg, preset_off);
+        let backup = preset_header_backup(&old_preset);
         logi!("restore header backup before parsing patched kernel image");
         restored[..HDR_BACKUP_SIZE].copy_from_slice(&backup);
+        restore_header_image_size_logged(&mut restored, &old_preset);
     }
     let kinfo = get_kernel_info(&restored)?;
     let mut out = PatchedKimg {
@@ -474,8 +514,10 @@ pub fn patch_update_img_buf(
     let kinfo = pimg.kinfo;
     let ori_kimg_len = pimg.ori_kimg_len;
     if let Some(po) = pimg.preset_offset {
-        let backup = preset_header_backup(read_preset(&kimg, po));
-        kimg[..HDR_BACKUP_SIZE].copy_from_slice(&backup);
+        // Same restore parse_image_patch_info() already logged.
+        let old_preset = *read_preset(&kimg, po);
+        kimg[..HDR_BACKUP_SIZE].copy_from_slice(&preset_header_backup(&old_preset));
+        restore_header_image_size(&mut kimg, &old_preset);
     }
 
     let mut kallsym_buf = kimg[..ori_kimg_len].to_vec();
@@ -500,6 +542,16 @@ pub fn patch_update_img_buf(
         Err(rc) => {
             logw!("kernel IKCONFIG blob not found (rc={rc}), kconfig unavailable at runtime");
             (0, 0, false)
+        }
+    };
+    let btf = match find_btf_blob(&kallsym_buf) {
+        Ok((start, size)) => {
+            logi!("btf blob at 0x{start:x}, size 0x{size:x}");
+            Some((start as i64, size as i64))
+        }
+        Err(rc) => {
+            logw!("kernel BTF blob not found (rc={rc}), btf unavailable at runtime");
+            None
         }
     };
     let align_kernel_size = align_ceil_i32(kinfo.kernel_size, SZ_4K as i32) as usize;
@@ -550,6 +602,12 @@ pub fn patch_update_img_buf(
     out[..ori_kimg_len].copy_from_slice(&kimg[..ori_kimg_len]);
     out[align_kimg_len..align_kimg_len + kpimg_len].copy_from_slice(&kpimg);
 
+    // The start image and extras are copied to kernel_pa + start_offset at
+    // boot; declare that copy in the header so the bootloader keeps it free.
+    let image_size = align_ceil_i32((start_offset + kpimg_len + extra_size) as i32, SZ_4K as i32);
+    logi!("image_size: 0x{:x} -> 0x{image_size:x}", kinfo.kernel_size);
+    kernel_resize(&kinfo, &mut out, image_size);
+
     let preset_off = align_kimg_len;
     let preset_end = preset_off + core::mem::size_of::<Preset>();
     if preset_end > out.len() {
@@ -584,16 +642,18 @@ pub fn patch_update_img_buf(
     new_preset.setup.start_offset = start_offset as i64;
     new_preset.setup.extra_size = extra_size as i64;
 
-    let (map_start, map_max_size) =
+    let (map_start, map_max_size, pac_end) =
         select_map_area(&kallsym, &mut kallsym_buf, ori_kimg_len as i32, is_gki)?;
     new_preset.setup.map_offset = map_start as i64;
     new_preset.setup.map_max_size = map_max_size as i64;
     logi!("map_start: 0x{map_start:x}, max_size: 0x{map_max_size:x}");
-    let sync_start = map_start as usize;
-    let sync_size = ((map_max_size * 2) as usize).min(ori_kimg_len.saturating_sub(sync_start));
+    let sync_start = map_start;
+    let sync_size = (pac_end - sync_start)
+        .max(0)
+        .min(ori_kimg_len as i32 - sync_start);
     if sync_size > 0 {
-        out[sync_start..sync_start + sync_size]
-            .copy_from_slice(&kallsym_buf[sync_start..sync_start + sync_size]);
+        let (start, end) = (sync_start as usize, (sync_start + sync_size) as usize);
+        out[start..end].copy_from_slice(&kallsym_buf[start..end]);
     }
 
     let imglen = ori_kimg_len as i32;
@@ -642,6 +702,17 @@ pub fn patch_update_img_buf(
     if kcfg_ok {
         new_preset.setup.kconfig_offset = kcfg_start;
         new_preset.setup.kconfig_size = kcfg_bytes;
+    }
+    if let Some((btf_offset, btf_size)) = btf {
+        new_preset.setup.btf_offset = btf_offset;
+        new_preset.setup.btf_size = btf_size;
+    }
+    if (kinfo.is_be != 0) != cfg!(target_endian = "big") {
+        let s = &mut new_preset.setup;
+        s.kconfig_offset = s.kconfig_offset.swap_bytes();
+        s.kconfig_size = s.kconfig_size.swap_bytes();
+        s.btf_offset = s.btf_offset.swap_bytes();
+        s.btf_size = s.btf_size.swap_bytes();
     }
     let paging_init = get_symbol_offset_exit(&kallsym, &kallsym_buf, "paging_init")?;
     new_preset.setup.paging_init_offset = relo_branch_func(&kallsym_buf, paging_init) as i64;
@@ -730,15 +801,17 @@ pub fn unpatch_img(kimg_path: &std::path::Path, out_path: &std::path::Path) -> R
         return write_x86_bzimage(&mut image, out_path);
     }
     let mut kernel_file = KernelFile::read(kimg_path)?;
-    let (preset_off, saved) = find_patched_preset(kernel_file.kimg())
-        .ok_or_else(|| Error::bad_preset("not patched kernel image"))?;
+    // like -r, the first magic is the preset; a zero saved size (legacy
+    // presets) means the image ends at the preset
+    let preset_off = find_full_preset(kernel_file.kimg())?;
     let preset: Preset = *read_preset(kernel_file.kimg(), preset_off);
     let backup = preset_header_backup(&preset);
     kernel_file.kimg_mut()[..HDR_BACKUP_SIZE].copy_from_slice(&backup);
-    let kimg_size = if saved > 0 {
-        saved as usize
-    } else {
-        preset_off
+    restore_header_image_size_logged(kernel_file.kimg_mut(), &preset);
+    let kimg_size = match preset.setup.kimg_size {
+        0 => preset_off,
+        saved => usize::try_from(saved as i32)
+            .map_err(|_| Error::bad_preset("invalid saved kernel image size"))?,
     };
     kernel_file.resize_kimg(kimg_size);
     kernel_file.write(out_path)
@@ -756,10 +829,9 @@ pub fn reset_key(
         return Err(Error::invalid_arg("superkey too long"));
     }
     let mut kernel_file = KernelFile::read(kimg_path)?;
-    let preset_off = find_preset(kernel_file.kimg())
-        .ok_or_else(|| Error::bad_preset("not patched kernel image"))?;
+    let preset_off = find_full_preset(kernel_file.kimg())?;
     let mut preset: Preset = *read_preset(kernel_file.kimg(), preset_off);
-    preset.setup.superkey = [0; SUPER_KEY_LEN];
+    // bytes after the new key's NUL keep their old values
     copy_cstr_into(&mut preset.setup.superkey, superkey.as_bytes());
     let end = preset_off + core::mem::size_of::<Preset>();
     kernel_file.kimg_mut()[preset_off..end].copy_from_slice(bytemuck::bytes_of(&preset));
@@ -780,8 +852,9 @@ pub fn dump_kallsym_path(kimg_path: &std::path::Path) -> Result<()> {
     let pimg = parse_image_patch_info(kf.kimg())?;
     let mut buf = kf.kimg()[..pimg.ori_kimg_len].to_vec();
     if let Some(po) = pimg.preset_offset {
-        let backup = preset_header_backup(read_preset(kf.kimg(), po));
-        buf[..HDR_BACKUP_SIZE].copy_from_slice(&backup);
+        let old_preset = *read_preset(kf.kimg(), po);
+        buf[..HDR_BACKUP_SIZE].copy_from_slice(&preset_header_backup(&old_preset));
+        restore_header_image_size(&mut buf, &old_preset);
     }
     let mut info = Kallsym::default();
     analyze_kallsym_info(&mut info, &mut buf, ArchType::Arm64, true)?;
@@ -964,9 +1037,121 @@ mod tests {
         assert!(!header_backup_has_valid_primary_entry(&[0; 8]));
     }
 
+    const ORI_LEN: usize = 0x2000;
+
+    /// Minimal arm64 Image of ORI_LEN bytes with header image_size `size`.
+    fn arm64_kimg(size: u64) -> Vec<u8> {
+        let mut k = vec![0u8; ORI_LEN];
+        k[..4].copy_from_slice(&0x1400_0010u32.to_le_bytes());
+        k[16..24].copy_from_slice(&size.to_le_bytes());
+        k[24..32].copy_from_slice(&2u64.to_le_bytes());
+        k[56..60].copy_from_slice(b"ARM\x64");
+        k[0x100..0x114].copy_from_slice(b"Linux version 6.1.0 ");
+        k
+    }
+
+    /// `ori` patched the way patch_update_img_buf() lays it out: header
+    /// image_size grown to `grown`, preset at the 4K-aligned end.
+    fn patched_kimg(ori: &[u8], grown: u64) -> Vec<u8> {
+        let mut preset: Preset = bytemuck::Zeroable::zeroed();
+        preset.header.magic.copy_from_slice(KP_MAGIC);
+        preset.setup.kimg_size = ORI_LEN as i64;
+        preset.setup.kernel_size = i64::from_le_bytes(ori[16..24].try_into().unwrap());
+        preset
+            .setup
+            .header_backup
+            .copy_from_slice(&ori[..HDR_BACKUP_SIZE]);
+        let mut out = ori.to_vec();
+        kernel_resize(&get_kernel_info(ori).unwrap(), &mut out, grown as i32);
+        out.extend_from_slice(bytemuck::bytes_of(&preset));
+        out
+    }
+
     #[test]
-    fn supported_version_is_0138() {
-        assert_eq!(crate::preset::KP_VERSION_U32, 0x0d08);
+    fn image_size_grows_and_restores_on_unpatch() {
+        let ori = arm64_kimg(0x3000);
+        let patched = patched_kimg(&ori, 0x9000);
+        assert_eq!(get_kernel_info(&patched).unwrap().kernel_size, 0x9000);
+        let dir = tempfile::tempdir().unwrap();
+        let (inp, outp) = (dir.path().join("in"), dir.path().join("out"));
+        std::fs::write(&inp, &patched).unwrap();
+        unpatch_img(&inp, &outp).unwrap();
+        assert_eq!(std::fs::read(&outp).unwrap(), ori);
+    }
+
+    #[test]
+    fn image_size_restored_before_repatch() {
+        let ori = arm64_kimg(0x3000);
+        let patched = patched_kimg(&ori, 0x9000);
+        // -p over a patched image sizes the new layout from the original
+        let pimg = parse_image_patch_info(&patched).unwrap();
+        assert_eq!(pimg.kinfo.kernel_size, 0x3000);
+        assert_eq!(pimg.ori_kimg_len, ORI_LEN);
+        let mut kimg = patched.clone();
+        let preset = *read_preset(&patched, pimg.preset_offset.unwrap());
+        assert_eq!(
+            restore_header_image_size(&mut kimg, &preset),
+            Some((0x9000, 0x3000))
+        );
+        assert_eq!(&kimg[..ORI_LEN], &ori[..]);
+        // already restored: nothing left to do
+        assert_eq!(restore_header_image_size(&mut kimg, &preset), None);
+    }
+
+    #[test]
+    fn image_size_restore_only_shrinks_to_nonzero() {
+        // an original zero image_size is never written back
+        let ori = arm64_kimg(0);
+        let patched = patched_kimg(&ori, 0x9000);
+        let preset = *read_preset(&patched, ORI_LEN);
+        let mut kimg = patched.clone();
+        assert_eq!(restore_header_image_size(&mut kimg, &preset), None);
+        assert_eq!(kimg, patched);
+        // a header not larger than the original is left alone
+        let ori = arm64_kimg(0x9000);
+        let patched = patched_kimg(&ori, 0x9000);
+        let preset = *read_preset(&patched, ORI_LEN);
+        let mut kimg = patched.clone();
+        assert_eq!(restore_header_image_size(&mut kimg, &preset), None);
+    }
+
+    #[test]
+    fn legacy_zero_kimg_size_unpatches_to_preset_offset() {
+        let ori = arm64_kimg(0x3000);
+        let mut patched = patched_kimg(&ori, 0x9000);
+        let size_off = ORI_LEN
+            + core::mem::offset_of!(Preset, setup)
+            + core::mem::offset_of!(crate::preset::SetupPreset, kimg_size);
+        patched[size_off..size_off + 8].fill(0);
+        assert!(find_patched_preset(&patched).is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let (inp, outp) = (dir.path().join("in"), dir.path().join("out"));
+        std::fs::write(&inp, &patched).unwrap();
+        unpatch_img(&inp, &outp).unwrap();
+        assert_eq!(std::fs::read(&outp).unwrap(), ori);
+    }
+
+    #[test]
+    fn reset_key_keeps_bytes_after_new_nul() {
+        let ori = arm64_kimg(0x3000);
+        let mut patched = patched_kimg(&ori, 0x9000);
+        let key_off = ORI_LEN
+            + core::mem::offset_of!(Preset, setup)
+            + core::mem::offset_of!(crate::preset::SetupPreset, superkey);
+        let old_key = b"averylongsuperkey";
+        patched[key_off..key_off + old_key.len()].copy_from_slice(old_key);
+        let dir = tempfile::tempdir().unwrap();
+        let (inp, outp) = (dir.path().join("in"), dir.path().join("out"));
+        std::fs::write(&inp, &patched).unwrap();
+        reset_key(&inp, &outp, "abc").unwrap();
+        let mut expected = patched.clone();
+        expected[key_off..key_off + 4].copy_from_slice(b"abc\0");
+        assert_eq!(std::fs::read(&outp).unwrap(), expected);
+    }
+
+    #[test]
+    fn supported_version_is_0140() {
+        assert_eq!(crate::preset::KP_VERSION_U32, 0x0e00);
     }
 
     #[test]
