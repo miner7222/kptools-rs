@@ -220,9 +220,17 @@ fn compress_bzip2(data: &[u8]) -> Result<Vec<u8>> {
     enc.finish().map_err(|e| Error::compress(e.to_string()))
 }
 
+/// XZ stream padding must be a multiple of four bytes and lzma-rust2
+/// rejects anything else; drop the 1-3 extra zero bytes some kernel
+/// images end with. A stream always ends in its footer magic, never zero.
+fn trim_xz_padding(data: &[u8]) -> &[u8] {
+    let zeros = data.iter().rev().take_while(|&&b| b == 0).count();
+    &data[..data.len() - zeros % 4]
+}
+
 fn decompress_xz_to(data: &[u8], out_path: &Path) -> Result<()> {
     use lzma_rust2::XzReader;
-    let mut dec = XzReader::new(data, true);
+    let mut dec = XzReader::new(trim_xz_padding(data), true);
     let mut buf = Vec::with_capacity(64 * 1024 * 1024);
     dec.read_to_end(&mut buf)
         .map_err(|e| Error::decompress(e.to_string()))?;
@@ -357,7 +365,7 @@ pub fn auto_depress_to_mem(data: &[u8]) -> Result<Vec<u8>> {
         6 => {
             use lzma_rust2::XzReader;
             logi!("Detected XZ format. Decompressing...");
-            XzReader::new(data, true)
+            XzReader::new(trim_xz_padding(data), true)
                 .read_to_end(&mut out)
                 .map_err(|e| Error::decompress(e.to_string()))?;
             logi!("XZ Decompressed: {} bytes", out.len());
@@ -995,6 +1003,21 @@ pub fn calculate_sha1(path: &Path) -> Result<[u8; 20]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xz_kernel_with_unaligned_zero_padding_decompresses() {
+        use std::io::Write as _;
+        let raw = b"kernel payload ".repeat(512);
+        let mut w =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(6)).unwrap();
+        w.write_all(&raw).unwrap();
+        let xz = w.finish().unwrap();
+        for pad in 0..=9 {
+            let mut data = xz.clone();
+            data.resize(xz.len() + pad, 0);
+            assert_eq!(auto_depress_to_mem(&data).unwrap(), raw, "pad {pad}");
+        }
+    }
 
     fn raw_boot_image(kernel_size: usize, tail: &[u8]) -> Vec<u8> {
         let mut hdr = BootImgHdr::zeroed();

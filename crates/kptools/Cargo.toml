@@ -21,8 +21,8 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 bzip2 = "0.6"
 lz4 = "1"
 lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
-lzma-rust2 = "0.20"
-zstd = "0.13"
+lzma-rust2 = "0.26"
+zstd = "0.14"
 zopfli = { version = "0.8", default-features = false, features = ["gzip", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
